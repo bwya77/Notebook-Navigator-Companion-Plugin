@@ -1,0 +1,77 @@
+name: Build and release
+
+on:
+  push:
+    branches:
+      - main
+    tags:
+      - 'v*'
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Set up Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Build plugin
+        run: npm run build
+
+      - name: Package plugin
+        shell: bash
+        run: |
+          mkdir -p release/notebook-navigator-companion-plugin
+          cp main.js manifest.json README.md release/notebook-navigator-companion-plugin/
+          cd release
+          zip -r notebook-navigator-companion-plugin.zip notebook-navigator-companion-plugin
+
+      - name: Upload build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: notebook-navigator-companion-plugin
+          path: release/notebook-navigator-companion-plugin.zip
+
+      - name: Release plugin
+        if: github.event_name == 'push'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          if [[ "${GITHUB_REF_TYPE}" == "tag" ]]; then
+            release_tag="${GITHUB_REF_NAME}"
+            release_title="Notebook Navigator Companion Plugin ${GITHUB_REF_NAME}"
+            prerelease_flag=""
+          else
+            release_tag="continuous"
+            release_title="Notebook Navigator Companion Plugin continuous build"
+            prerelease_flag="--prerelease"
+            git tag -f "${release_tag}" "${GITHUB_SHA}"
+            git push -f origin "${release_tag}"
+          fi
+
+          if gh release view "${release_tag}" >/dev/null 2>&1; then
+            gh release edit "${release_tag}" --title "${release_title}" ${prerelease_flag}
+          else
+            gh release create "${release_tag}" --title "${release_title}" --notes "Compiled plugin build." ${prerelease_flag}
+          fi
+
+          gh release upload "${release_tag}" release/notebook-navigator-companion-plugin.zip --clobber
