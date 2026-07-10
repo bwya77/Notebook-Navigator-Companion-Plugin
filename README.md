@@ -2,7 +2,10 @@
 
 Notebook Navigator Companion Plugin is a local Obsidian companion plugin for Notebook Navigator.
 
-It currently adds one behavior: when you select a parent tag in Notebook Navigator, the note list is forced to include notes tagged with that parent tag and notes tagged with descendant tags.
+It currently adds two behaviors:
+
+1. Parent-tag rollup: when you select a parent tag in Notebook Navigator, the note list is forced to include notes tagged with that parent tag and notes tagged with descendant tags.
+2. Optional visual relation lines for nested tags, configurable in the plugin Settings tab (and via command palette toggles) for solid or dotted lines.
 
 Example:
 
@@ -55,8 +58,18 @@ Notebook Navigator updates should not remove this plugin. If parent-tag rollup s
 
 1. Confirm this plugin is still enabled in Obsidian.
 2. Confirm Notebook Navigator is enabled.
-3. Run the command palette action `Notebook Navigator Companion Plugin: Enable tag descendant rollup now`.
-4. If the notice says Notebook Navigator no longer exposes descendant-note controls, update `src/main.ts` to match Notebook Navigator's new API or DOM selector.
+3. Run `Notebook Navigator Companion Plugin: Enable tag descendant rollup now`.
+4. Open **Settings → Community plugins → Notebook Navigator Companion Plugin** to manage all companion behavior:
+   - Show subtag notes in parent tags (core rollup behavior)
+   - Dim tags outside the focused tree (optional)
+   - Add delete icon to quick actions (optional trash action on file rows)
+   - Relation line controls (enable/disable, style, color contrast)
+5. Use relation-line commands as needed:
+   - `Notebook Navigator Companion Plugin: Set relation lines to solid`
+   - `Notebook Navigator Companion Plugin: Set relation lines to dotted`
+   - `Notebook Navigator Companion Plugin: Enable relation lines`
+   - `Notebook Navigator Companion Plugin: Disable relation lines`
+6. If the notice says Notebook Navigator no longer exposes descendant-note controls, update `src/main.ts` to match Notebook Navigator's new API or DOM selector.
 
 Integration points to check:
 
@@ -66,6 +79,7 @@ Integration points to check:
 | Tag row selector | `.nn-tag` |
 | Selected tag selector | `.nn-tag.nn-selected` |
 | API methods | `getUXPreferences()` and `setIncludeDescendantNotes(true)` |
+| Relation line classes | `body.nncp-relation-lines` and `body.nncp-relation-lines-dotted` |
 
 ## Release automation
 
