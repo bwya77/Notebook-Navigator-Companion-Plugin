@@ -18,6 +18,7 @@ const QUICK_ACTION_TRASH_SEPARATOR_CLASS = 'nncp-quick-action-trash-separator';
 
 type RelationLineStyle = 'solid' | 'dotted';
 type RelationLineColorMode = 'normal' | 'muted' | 'faint';
+type FrontmatterTagClickBehavior = 'search' | 'navigate';
 
 interface NotebookNavigatorCompanionSettings {
   autoEnableDescendantRollup: boolean;
@@ -29,6 +30,7 @@ interface NotebookNavigatorCompanionSettings {
   relationLinesEnabled: boolean;
   relationLineStyle: RelationLineStyle;
   relationLineColorMode: RelationLineColorMode;
+  frontmatterTagClickBehavior: FrontmatterTagClickBehavior;
   dimTagsOutsideFocusedTree: boolean;
   addDeleteToQuickActions: boolean;
 }
@@ -43,6 +45,7 @@ const DEFAULT_SETTINGS: NotebookNavigatorCompanionSettings = {
   relationLinesEnabled: true,
   relationLineStyle: 'solid',
   relationLineColorMode: 'normal',
+  frontmatterTagClickBehavior: 'search',
   dimTagsOutsideFocusedTree: false,
   addDeleteToQuickActions: true
 };
@@ -54,6 +57,11 @@ interface NotebookNavigatorUXPreferences {
 interface NotebookNavigatorPluginApi {
   getUXPreferences: () => NotebookNavigatorUXPreferences | null;
   setIncludeDescendantNotes: (value: boolean) => void;
+  api?: {
+    navigation?: {
+      navigateToTag?: (tag: string) => Promise<boolean> | boolean;
+    };
+  } | null;
 }
 
 interface ObsidianPluginRegistry {
@@ -81,6 +89,7 @@ export default class NotebookNavigatorCompanionPlugin extends Plugin {
   async onload(): Promise<void> {
     await this.loadSettings();
     this.handleTagClick = this.handleTagClick.bind(this);
+    this.handleFrontmatterTagClick = this.handleFrontmatterTagClick.bind(this);
     this.handleTagKeyboardSelection = this.handleTagKeyboardSelection.bind(this);
     this.enableForSelectedTag = this.enableForSelectedTag.bind(this);
 
@@ -89,8 +98,10 @@ export default class NotebookNavigatorCompanionPlugin extends Plugin {
     this.addSettingTab(new NotebookNavigatorCompanionSettingTab(this.app, this));
     this.setupQuickActionDeleteEnhancer();
 
+    document.addEventListener('click', this.handleFrontmatterTagClick, true);
     document.addEventListener('click', this.handleTagClick, true);
     document.addEventListener('keyup', this.handleTagKeyboardSelection, true);
+    this.register(() => document.removeEventListener('click', this.handleFrontmatterTagClick, true));
     this.register(() => document.removeEventListener('click', this.handleTagClick, true));
     this.register(() => document.removeEventListener('keyup', this.handleTagKeyboardSelection, true));
 
@@ -192,8 +203,8 @@ export default class NotebookNavigatorCompanionPlugin extends Plugin {
   }
 
   private handleTagClick(event: MouseEvent): void {
-    const target = event.target;
-    if (!(target instanceof Element) || !target.closest(NOTEBOOK_NAVIGATOR_TAG_SELECTOR)) {
+    const target = this.getElementFromEventTarget(event.target);
+    if (!target || !target.closest(NOTEBOOK_NAVIGATOR_TAG_SELECTOR)) {
       return;
     }
 
@@ -206,13 +217,157 @@ export default class NotebookNavigatorCompanionPlugin extends Plugin {
     }, 0);
   }
 
+  private handleFrontmatterTagClick(event: MouseEvent): void {
+    if (this.companionSettings.frontmatterTagClickBehavior !== 'navigate') {
+      return;
+    }
+
+    const target = this.getElementFromEventTarget(event.target);
+    if (!target) {
+      return;
+    }
+
+    const normalizedTag = this.getFrontmatterTagFromTarget(target);
+    if (!normalizedTag) {
+      return;
+    }
+
+    event.preventDefault();
+    event.stopPropagation();
+    void this.navigateToNotebookNavigatorTag(normalizedTag);
+  }
+
+  private getFrontmatterTagFromTarget(target: Element): string | null {
+    if (target.closest(NOTEBOOK_NAVIGATOR_TAG_SELECTOR)) {
+      return null;
+    }
+
+    const frontmatterTagElement = target.closest(
+      '.metadata-container [data-href^="#"], .metadata-container .multi-select-pill, .metadata-container .tag, .metadata-property [data-href^="#"], .metadata-property .multi-select-pill, .metadata-property .tag'
+    );
+    if (!frontmatterTagElement) {
+      return null;
+    }
+
+    const rawTagValue =
+      frontmatterTagElement.getAttribute('data-href') ??
+      frontmatterTagElement.getAttribute('href') ??
+      frontmatterTagElement.getAttribute('aria-label') ??
+      frontmatterTagElement.textContent ??
+      '';
+    const normalizedValue = this.normalizeTagValue(rawTagValue);
+    return normalizedValue.length > 0 ? normalizedValue : null;
+  }
+
+  private async navigateToNotebookNavigatorTag(normalizedTag: string): Promise<boolean> {
+    if (!this.getNotebookNavigatorPlugin()) {
+      return false;
+    }
+
+    const appliedWithApi = await this.navigateToTagViaNotebookNavigatorApi(normalizedTag);
+
+    const notebookNavigatorTags = Array.from(
+      document.querySelectorAll(
+        '.nn-tag, .nn-navitem[data-tag], .nn-navitem[data-value^="#"], .nn-navitem[data-item-type="tag"]'
+      )
+    );
+    const matchingTag = notebookNavigatorTags.find((tagElement) => this.getNavigatorTagValue(tagElement) === normalizedTag);
+    if (!matchingTag || !(matchingTag instanceof HTMLElement)) {
+      if (appliedWithApi) {
+        return true;
+      }
+      if (this.companionSettings.showCommandNotices) {
+        new Notice(`Notebook Navigator tag not found: #${normalizedTag}`);
+      }
+      return false;
+    }
+
+    this.triggerNotebookNavigatorTagClick(matchingTag);
+    return true;
+  }
+
+  private async navigateToTagViaNotebookNavigatorApi(normalizedTag: string): Promise<boolean> {
+    const notebookNavigator = this.getNotebookNavigatorPlugin();
+    const navigateToTag = notebookNavigator?.api?.navigation?.navigateToTag;
+    if (typeof navigateToTag !== 'function') {
+      return false;
+    }
+
+    try {
+      const canonicalResult = await Promise.resolve(navigateToTag(normalizedTag));
+      if (canonicalResult) {
+        return true;
+      }
+      const hashResult = await Promise.resolve(navigateToTag(`#${normalizedTag}`));
+      if (hashResult) {
+        return true;
+      }
+    } catch {
+      return false;
+    }
+
+    return false;
+  }
+
+  private triggerNotebookNavigatorTagClick(tagElement: HTMLElement): void {
+    const primaryTarget =
+      tagElement.querySelector<HTMLElement>(
+        '.nn-navitem-content, .nn-tag-label, .nn-navitem-label, .nn-navitem-title, .nn-tag-name'
+      ) ?? tagElement;
+    primaryTarget.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true, view: window }));
+  }
+
+  private getNavigatorTagValue(tagElement: Element): string | null {
+    const dataTagValue = this.normalizeTagValue(tagElement.getAttribute('data-tag') ?? '');
+    if (dataTagValue.length > 0) {
+      return dataTagValue;
+    }
+
+    const dataValue = this.normalizeTagValue(tagElement.getAttribute('data-value') ?? '');
+    if (dataValue.length > 0) {
+      return dataValue;
+    }
+
+    const ariaLabelValue = this.normalizeTagValue(tagElement.getAttribute('aria-label') ?? '');
+    if (ariaLabelValue.length > 0) {
+      return ariaLabelValue;
+    }
+
+    const preferredLabel =
+      tagElement.querySelector('.nn-tag-label, .nn-navitem-label, .nn-navitem-title, .nn-tag-name')?.textContent ??
+      tagElement.textContent ??
+      '';
+    const textContent = this.normalizeTagValue(preferredLabel.replace(/\s+\(\d+\)\s*$/, ''));
+    return textContent.length > 0 ? textContent : null;
+  }
+
+  private normalizeTagValue(value: string): string {
+    const trimmed = value.trim();
+    const tagMatch = trimmed.match(/#([A-Za-z0-9/_-]+)/);
+    if (tagMatch && tagMatch[1]) {
+      return tagMatch[1].toLowerCase();
+    }
+
+    return trimmed.replace(/^#+/, '').toLowerCase();
+  }
+
+  private getElementFromEventTarget(target: EventTarget | null): Element | null {
+    if (target instanceof Element) {
+      return target;
+    }
+    if (target instanceof Node) {
+      return target.parentElement;
+    }
+    return null;
+  }
+
   private handleTagKeyboardSelection(event: KeyboardEvent): void {
     if (event.key !== 'Enter' && event.key !== ' ') {
       return;
     }
 
-    const target = event.target;
-    if (!(target instanceof Element) || !target.closest(NOTEBOOK_NAVIGATOR_TAG_SELECTOR)) {
+    const target = this.getElementFromEventTarget(event.target);
+    if (!target || !target.closest(NOTEBOOK_NAVIGATOR_TAG_SELECTOR)) {
       return;
     }
 
@@ -617,6 +772,22 @@ class NotebookNavigatorCompanionSettingTab extends PluginSettingTab {
       });
 
     new Setting(containerEl)
+      .setName('Frontmatter tag click behavior')
+      .setDesc('Choose whether frontmatter tag clicks run search or jump to Notebook Navigator.')
+      .addDropdown((dropdown) => {
+        dropdown
+          .addOption('search', 'Search (Obsidian default)')
+          .addOption('navigate', 'Navigate in Notebook Navigator')
+          .setValue(settings.frontmatterTagClickBehavior)
+          .onChange(async (value: string) => {
+            if (value !== 'search' && value !== 'navigate') {
+              return;
+            }
+            await this.plugin.updateSettings({ frontmatterTagClickBehavior: value });
+          });
+      });
+
+    new Setting(containerEl)
       .setName('Add delete icon to quick actions')
       .setDesc('Adds a trash icon to Notebook Navigator quick actions for deleting files.')
       .addToggle((toggle) => {
@@ -684,6 +855,7 @@ class NotebookNavigatorCompanionSettingTab extends PluginSettingTab {
             relationLinesEnabled: true,
             relationLineStyle: 'solid',
             relationLineColorMode: 'normal',
+            frontmatterTagClickBehavior: 'search',
             dimTagsOutsideFocusedTree: false,
             addDeleteToQuickActions: true
           });

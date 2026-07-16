@@ -2,10 +2,11 @@
 
 Notebook Navigator Companion Plugin is a local Obsidian companion plugin for Notebook Navigator.
 
-It currently adds two behaviors:
+It currently adds three behaviors:
 
 1. Parent-tag rollup: when you select a parent tag in Notebook Navigator, the note list is forced to include notes tagged with that parent tag and notes tagged with descendant tags.
 2. Optional visual relation lines for nested tags, configurable in the plugin Settings tab (and via command palette toggles) for solid or dotted lines.
+3. Frontmatter tag click behavior: choose whether clicking a frontmatter `tags` value uses Obsidian search (default) or jumps directly to that tag in Notebook Navigator.
 
 Example:
 
@@ -62,6 +63,7 @@ Notebook Navigator updates should not remove this plugin. If parent-tag rollup s
 4. Open **Settings → Community plugins → Notebook Navigator Companion Plugin** to manage all companion behavior:
    - Show subtag notes in parent tags (core rollup behavior)
    - Dim tags outside the focused tree (optional)
+   - Frontmatter tag click behavior (search or Notebook Navigator navigation)
    - Add delete icon to quick actions (optional trash action on file rows)
    - Relation line controls (enable/disable, style, color contrast)
 5. Use relation-line commands as needed:
