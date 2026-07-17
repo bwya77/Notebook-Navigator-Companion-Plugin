@@ -1,4 +1,4 @@
-import { Notice, Plugin, PluginSettingTab, Setting, setIcon, type App } from 'obsidian';
+import { Notice, Plugin, PluginSettingTab, Setting, setIcon, TFile, type App } from 'obsidian';
 
 const NOTEBOOK_NAVIGATOR_PLUGIN_ID = 'notebook-navigator';
 const NOTEBOOK_NAVIGATOR_TAG_SELECTOR = '.nn-tag, .nn-navitem';
@@ -15,6 +15,13 @@ const QUICK_ACTION_ITEM_SELECTOR = '.nn-quick-action-item';
 const QUICK_ACTION_FILE_SELECTOR = '.nn-file[data-path]';
 const QUICK_ACTION_TRASH_CLASS = 'nncp-quick-action-trash';
 const QUICK_ACTION_TRASH_SEPARATOR_CLASS = 'nncp-quick-action-trash-separator';
+const NEW_NOTE_TAG_ARM_WINDOW_MS = 15_000;
+const NEW_NOTE_COMMAND_IDS = new Set([
+  'editor:new-file',
+  'file-explorer:new-file',
+  'app:new-note',
+  'create-new-note'
+]);
 
 type RelationLineStyle = 'solid' | 'dotted';
 type RelationLineColorMode = 'normal' | 'muted' | 'faint';
@@ -31,6 +38,7 @@ interface NotebookNavigatorCompanionSettings {
   relationLineStyle: RelationLineStyle;
   relationLineColorMode: RelationLineColorMode;
   frontmatterTagClickBehavior: FrontmatterTagClickBehavior;
+  autoTagCtrlNNewNotesFromSelectedTag: boolean;
   dimTagsOutsideFocusedTree: boolean;
   addDeleteToQuickActions: boolean;
 }
@@ -46,6 +54,7 @@ const DEFAULT_SETTINGS: NotebookNavigatorCompanionSettings = {
   relationLineStyle: 'solid',
   relationLineColorMode: 'normal',
   frontmatterTagClickBehavior: 'search',
+  autoTagCtrlNNewNotesFromSelectedTag: false,
   dimTagsOutsideFocusedTree: false,
   addDeleteToQuickActions: true
 };
@@ -60,6 +69,12 @@ interface NotebookNavigatorPluginApi {
   api?: {
     navigation?: {
       navigateToTag?: (tag: string) => Promise<boolean> | boolean;
+    };
+    selection?: {
+      getNavItem?: () => {
+        type: 'folder' | 'tag' | 'property' | 'none';
+        tag: string | null;
+      };
     };
   } | null;
 }
@@ -85,25 +100,37 @@ export default class NotebookNavigatorCompanionPlugin extends Plugin {
   private companionSettings: NotebookNavigatorCompanionSettings = DEFAULT_SETTINGS;
   private lastBackgroundCheckAt = 0;
   private quickActionObserver: MutationObserver | null = null;
+  private pendingCtrlNTagForNextNote: { tag: string; armedAt: number } | null = null;
 
   async onload(): Promise<void> {
     await this.loadSettings();
     this.handleTagClick = this.handleTagClick.bind(this);
     this.handleFrontmatterTagClick = this.handleFrontmatterTagClick.bind(this);
     this.handleTagKeyboardSelection = this.handleTagKeyboardSelection.bind(this);
+    this.handleCtrlNKeydown = this.handleCtrlNKeydown.bind(this);
     this.enableForSelectedTag = this.enableForSelectedTag.bind(this);
 
     this.applyRelationLineClasses();
     this.injectRelationLineStyles();
     this.addSettingTab(new NotebookNavigatorCompanionSettingTab(this.app, this));
     this.setupQuickActionDeleteEnhancer();
+    this.installNewNoteCommandArmHook();
 
     document.addEventListener('click', this.handleFrontmatterTagClick, true);
     document.addEventListener('click', this.handleTagClick, true);
+    document.addEventListener('keydown', this.handleCtrlNKeydown, true);
     document.addEventListener('keyup', this.handleTagKeyboardSelection, true);
     this.register(() => document.removeEventListener('click', this.handleFrontmatterTagClick, true));
     this.register(() => document.removeEventListener('click', this.handleTagClick, true));
+    this.register(() => document.removeEventListener('keydown', this.handleCtrlNKeydown, true));
     this.register(() => document.removeEventListener('keyup', this.handleTagKeyboardSelection, true));
+    this.registerEvent(
+      this.app.vault.on('create', (file) => {
+        if (file instanceof TFile) {
+          void this.handleVaultFileCreate(file);
+        }
+      })
+    );
 
     this.addCommand({
       id: 'enable-tag-descendant-rollup-now',
@@ -359,6 +386,142 @@ export default class NotebookNavigatorCompanionPlugin extends Plugin {
       return target.parentElement;
     }
     return null;
+  }
+
+  private installNewNoteCommandArmHook(): void {
+    const appWithCommands = this.app as App & {
+      commands?: { executeCommandById?: (commandId: string) => boolean };
+    };
+    const commandManager = appWithCommands.commands;
+    if (!commandManager || typeof commandManager.executeCommandById !== 'function') {
+      return;
+    }
+
+    const originalExecuteCommandById = commandManager.executeCommandById.bind(commandManager);
+    commandManager.executeCommandById = (commandId: string): boolean => {
+      if (this.shouldArmNextNoteTagForCommand(commandId)) {
+        this.armPendingTagForNextNote();
+      }
+      return originalExecuteCommandById(commandId);
+    };
+
+    this.register(() => {
+      commandManager.executeCommandById = originalExecuteCommandById;
+    });
+  }
+
+  private shouldArmNextNoteTagForCommand(commandId: string): boolean {
+    if (!this.companionSettings.autoTagCtrlNNewNotesFromSelectedTag) {
+      return false;
+    }
+    if (NEW_NOTE_COMMAND_IDS.has(commandId)) {
+      return true;
+    }
+
+    const normalizedCommandId = commandId.toLowerCase();
+    if (normalizedCommandId.includes('folder')) {
+      return false;
+    }
+
+    return (
+      normalizedCommandId.includes('new') &&
+      (normalizedCommandId.includes('note') || normalizedCommandId.includes('file'))
+    );
+  }
+
+  private armPendingTagForNextNote(): void {
+    const selectedTag = this.getSelectedNotebookNavigatorTag();
+    if (!selectedTag) {
+      return;
+    }
+    this.pendingCtrlNTagForNextNote = { tag: selectedTag, armedAt: Date.now() };
+  }
+
+  private handleCtrlNKeydown(event: KeyboardEvent): void {
+    if (!this.companionSettings.autoTagCtrlNNewNotesFromSelectedTag || event.repeat) {
+      return;
+    }
+    if (!(event.ctrlKey || event.metaKey) || event.altKey || event.shiftKey) {
+      return;
+    }
+    if (event.key.toLowerCase() !== 'n') {
+      return;
+    }
+
+    this.armPendingTagForNextNote();
+  }
+
+  private getSelectedNotebookNavigatorTag(): string | null {
+    const notebookNavigator = this.getNotebookNavigatorPlugin();
+    const navItem = notebookNavigator?.api?.selection?.getNavItem?.();
+    if (navItem?.type === 'tag') {
+      const selectedTagFromApi = this.normalizeTagValue(navItem.tag ?? '');
+      if (selectedTagFromApi) {
+        return selectedTagFromApi;
+      }
+    }
+
+    const storedTag = this.normalizeTagValue(window.localStorage.getItem('notebook-navigator-selected-tag') ?? '');
+    if (storedTag) {
+      return storedTag;
+    }
+
+    const selectedElement = document.querySelector(NOTEBOOK_NAVIGATOR_SELECTED_TAG_SELECTOR);
+    if (!(selectedElement instanceof Element)) {
+      return null;
+    }
+
+    return this.getNavigatorTagValue(selectedElement);
+  }
+
+  private async handleVaultFileCreate(file: TFile): Promise<void> {
+    let pending = this.pendingCtrlNTagForNextNote;
+    this.pendingCtrlNTagForNextNote = null;
+    if (!pending && this.companionSettings.autoTagCtrlNNewNotesFromSelectedTag && this.isLikelyUntitledNewNote(file)) {
+      const selectedTag = this.getSelectedNotebookNavigatorTag();
+      if (selectedTag) {
+        pending = { tag: selectedTag, armedAt: Date.now() };
+      }
+    }
+    if (!pending || file.extension !== 'md') {
+      return;
+    }
+    if (Date.now() - pending.armedAt > NEW_NOTE_TAG_ARM_WINDOW_MS) {
+      return;
+    }
+
+    await this.app.fileManager.processFrontMatter(file, (frontmatter) => {
+      const nextTag = pending.tag;
+      const tagsValue = frontmatter.tags;
+
+      if (tagsValue === undefined || tagsValue === null || tagsValue === '') {
+        frontmatter.tags = [nextTag];
+        return;
+      }
+
+      const normalizedExistingTags = new Set<string>();
+      const tagList = Array.isArray(tagsValue) ? tagsValue : [tagsValue];
+      const rewrittenTagList: string[] = [];
+
+      for (const tagEntry of tagList) {
+        const normalizedTag = this.normalizeTagValue(String(tagEntry ?? ''));
+        if (!normalizedTag || normalizedExistingTags.has(normalizedTag)) {
+          continue;
+        }
+        normalizedExistingTags.add(normalizedTag);
+        rewrittenTagList.push(normalizedTag);
+      }
+
+      if (!normalizedExistingTags.has(nextTag)) {
+        rewrittenTagList.push(nextTag);
+      }
+
+      frontmatter.tags = rewrittenTagList;
+    });
+  }
+
+  private isLikelyUntitledNewNote(file: TFile): boolean {
+    return /^Untitled(?:\s+\d+)?$/i.test(file.basename.trim());
   }
 
   private handleTagKeyboardSelection(event: KeyboardEvent): void {
@@ -788,6 +951,15 @@ class NotebookNavigatorCompanionSettingTab extends PluginSettingTab {
       });
 
     new Setting(containerEl)
+      .setName('Auto-tag new Ctrl+N notes from selected tag')
+      .setDesc('When Ctrl+N creates a note, add the currently selected Notebook Navigator tag to frontmatter tags.')
+      .addToggle((toggle) => {
+        toggle.setValue(settings.autoTagCtrlNNewNotesFromSelectedTag).onChange(async (value) => {
+          await this.plugin.updateSettings({ autoTagCtrlNNewNotesFromSelectedTag: value });
+        });
+      });
+
+    new Setting(containerEl)
       .setName('Add delete icon to quick actions')
       .setDesc('Adds a trash icon to Notebook Navigator quick actions for deleting files.')
       .addToggle((toggle) => {
@@ -856,6 +1028,7 @@ class NotebookNavigatorCompanionSettingTab extends PluginSettingTab {
             relationLineStyle: 'solid',
             relationLineColorMode: 'normal',
             frontmatterTagClickBehavior: 'search',
+            autoTagCtrlNNewNotesFromSelectedTag: false,
             dimTagsOutsideFocusedTree: false,
             addDeleteToQuickActions: true
           });
