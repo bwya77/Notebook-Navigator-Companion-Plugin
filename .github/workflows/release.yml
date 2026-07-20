@@ -58,20 +58,24 @@ jobs:
         run: |
           if [[ "${GITHUB_REF_TYPE}" == "tag" ]]; then
             release_tag="${GITHUB_REF_NAME}"
-            release_title="Notebook Navigator Companion Plugin ${GITHUB_REF_NAME}"
-            prerelease_flag=""
           else
-            release_tag="continuous"
-            release_title="Notebook Navigator Companion Plugin continuous build"
-            prerelease_flag="--prerelease"
-            git tag -f "${release_tag}" "${GITHUB_SHA}"
-            git push -f origin "${release_tag}"
+            manifest_version=$(node -p "require('./manifest.json').version")
+            release_tag="v${manifest_version}"
+
+            if git rev-parse "${release_tag}" >/dev/null 2>&1; then
+              echo "Tag ${release_tag} already exists locally; reusing it for this push."
+            else
+              git tag "${release_tag}" "${GITHUB_SHA}"
+              git push origin "${release_tag}"
+            fi
           fi
 
+          release_title="Notebook Navigator Companion Plugin ${release_tag}"
+
           if gh release view "${release_tag}" >/dev/null 2>&1; then
-            gh release edit "${release_tag}" --title "${release_title}" ${prerelease_flag}
+            gh release edit "${release_tag}" --title "${release_title}"
           else
-            gh release create "${release_tag}" --title "${release_title}" --notes "Compiled plugin build." ${prerelease_flag}
+            gh release create "${release_tag}" --title "${release_title}" --notes "Compiled plugin build for ${release_tag}."
           fi
 
           gh release upload "${release_tag}" release/notebook-navigator-companion-plugin.zip --clobber
