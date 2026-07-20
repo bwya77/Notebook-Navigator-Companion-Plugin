@@ -10,6 +10,8 @@ const RELATION_TRUNK_CLASS = 'nncp-relation-trunk';
 const RELATION_ELBOW_CLASS = 'nncp-relation-elbow';
 const FOCUS_DIMMING_CLASS = 'nncp-focus-dimming';
 const OUTSIDE_FOCUS_CLASS = 'nncp-outside-focus';
+const NOTEBOOK_NAVIGATOR_TAG_ONLY_SELECTOR = '.nn-tag, .nn-navitem[data-tag], .nn-navitem[data-nav-item-type="tag"]';
+const TAG_LABEL_SELECTOR = '.nn-navitem-name, .nn-tag-label, .nn-navitem-label, .nn-navitem-title, .nn-tag-name';
 const QUICK_ACTION_PANEL_SELECTOR = '.nn-quick-actions-panel';
 const QUICK_ACTION_ITEM_SELECTOR = '.nn-quick-action-item';
 const QUICK_ACTION_FILE_SELECTOR = '.nn-file[data-path]';
@@ -26,6 +28,7 @@ const NEW_NOTE_COMMAND_IDS = new Set([
 type RelationLineStyle = 'solid' | 'dotted';
 type RelationLineColorMode = 'normal' | 'muted' | 'faint';
 type FrontmatterTagClickBehavior = 'search' | 'navigate';
+type TagCaseMode = 'none' | 'lower' | 'upper' | 'camel';
 
 interface NotebookNavigatorCompanionSettings {
   autoEnableDescendantRollup: boolean;
@@ -41,6 +44,7 @@ interface NotebookNavigatorCompanionSettings {
   autoTagCtrlNNewNotesFromSelectedTag: boolean;
   dimTagsOutsideFocusedTree: boolean;
   addDeleteToQuickActions: boolean;
+  tagCaseInNavigator: TagCaseMode;
 }
 
 const DEFAULT_SETTINGS: NotebookNavigatorCompanionSettings = {
@@ -56,7 +60,8 @@ const DEFAULT_SETTINGS: NotebookNavigatorCompanionSettings = {
   frontmatterTagClickBehavior: 'search',
   autoTagCtrlNNewNotesFromSelectedTag: false,
   dimTagsOutsideFocusedTree: false,
-  addDeleteToQuickActions: true
+  addDeleteToQuickActions: true,
+  tagCaseInNavigator: 'none'
 };
 
 interface NotebookNavigatorUXPreferences {
@@ -101,6 +106,7 @@ export default class NotebookNavigatorCompanionPlugin extends Plugin {
   private lastBackgroundCheckAt = 0;
   private quickActionObserver: MutationObserver | null = null;
   private pendingCtrlNTagForNextNote: { tag: string; armedAt: number } | null = null;
+  private tagCaseOriginalText = new Map<HTMLElement, { identity: string; original: string }>();
 
   async onload(): Promise<void> {
     await this.loadSettings();
@@ -171,6 +177,13 @@ export default class NotebookNavigatorCompanionPlugin extends Plugin {
     this.registerEvent(this.app.workspace.on('layout-change', this.enableForSelectedTag));
     this.registerEvent(this.app.workspace.on('active-leaf-change', this.enableForSelectedTag));
     this.registerInterval(window.setInterval(() => this.runBackgroundRollupCheck(), 500));
+    this.registerInterval(
+      window.setInterval(() => {
+        if (this.companionSettings.tagCaseInNavigator !== 'none') {
+          this.applyTagCaseTransform();
+        }
+      }, 500)
+    );
     window.setTimeout(this.enableForSelectedTag, 1000);
   }
 
@@ -181,6 +194,7 @@ export default class NotebookNavigatorCompanionPlugin extends Plugin {
     this.clearFocusedTreeDimming();
     this.disconnectQuickActionDeleteEnhancer();
     this.removeQuickActionDeleteButtons();
+    this.restoreAllTagLabels();
   }
 
   private getNotebookNavigatorPlugin(): NotebookNavigatorPluginApi | null {
@@ -219,6 +233,7 @@ export default class NotebookNavigatorCompanionPlugin extends Plugin {
       this.refreshRelationLineDecorations();
     }
     this.refreshFocusedTreeDimming();
+    this.applyTagCaseTransform();
 
     if (!this.companionSettings.autoEnableDescendantRollup || !this.companionSettings.enableWorkspaceWatchers) {
       return;
@@ -241,6 +256,7 @@ export default class NotebookNavigatorCompanionPlugin extends Plugin {
       }
       this.refreshRelationLineDecorations();
       this.refreshFocusedTreeDimming();
+      this.applyTagCaseTransform();
     }, 0);
   }
 
@@ -269,10 +285,28 @@ export default class NotebookNavigatorCompanionPlugin extends Plugin {
       return null;
     }
 
-    const frontmatterTagElement = target.closest(
-      '.metadata-container [data-href^="#"], .metadata-container .multi-select-pill, .metadata-container .tag, .metadata-property [data-href^="#"], .metadata-property .multi-select-pill, .metadata-property .tag'
-    );
+    const metadataProperty = target.closest('.metadata-property[data-property-key]');
+    if (!(metadataProperty instanceof HTMLElement)) {
+      return null;
+    }
+
+    const propertyKey = (metadataProperty.getAttribute('data-property-key') ?? '').trim().toLowerCase();
+    if (propertyKey !== 'tags' && propertyKey !== 'tag') {
+      return null;
+    }
+
+    const frontmatterTagElement = target.closest('.metadata-property [data-href^="#"], .metadata-property .multi-select-pill, .metadata-property .tag');
     if (!frontmatterTagElement) {
+      return null;
+    }
+    if (!metadataProperty.contains(frontmatterTagElement)) {
+      return null;
+    }
+
+    const removeControl = target.closest(
+      '.multi-select-pill-remove-button, .multi-select-pill-remove-icon, button[aria-label*="remove" i], [role="button"][aria-label*="remove" i], [aria-label*="remove tag" i]'
+    );
+    if (removeControl && frontmatterTagElement.contains(removeControl)) {
       return null;
     }
 
@@ -366,6 +400,103 @@ export default class NotebookNavigatorCompanionPlugin extends Plugin {
       '';
     const textContent = this.normalizeTagValue(preferredLabel.replace(/\s+\(\d+\)\s*$/, ''));
     return textContent.length > 0 ? textContent : null;
+  }
+
+  private getTagRowIdentity(tagElement: Element): string {
+    return (
+      tagElement.getAttribute('data-tag') ??
+      tagElement.getAttribute('data-value') ??
+      tagElement.getAttribute('data-path') ??
+      tagElement.getAttribute('aria-label') ??
+      ''
+    );
+  }
+
+  private applyTagCaseTransform(): void {
+    const mode = this.companionSettings.tagCaseInNavigator;
+    const tagRows = Array.from(document.querySelectorAll<HTMLElement>(NOTEBOOK_NAVIGATOR_TAG_ONLY_SELECTOR));
+    const seenLabels = new Set<HTMLElement>();
+
+    for (const row of tagRows) {
+      const label = row.querySelector<HTMLElement>(TAG_LABEL_SELECTOR);
+      if (!label) {
+        continue;
+      }
+      seenLabels.add(label);
+
+      const identity = this.getTagRowIdentity(row);
+      const cached = this.tagCaseOriginalText.get(label);
+      let original: string;
+      if (cached && identity !== '' && cached.identity === identity) {
+        original = cached.original;
+      } else {
+        original = label.textContent ?? '';
+        this.tagCaseOriginalText.set(label, { identity, original });
+      }
+
+      const nextText = this.computeCasedTagLabel(original, mode);
+      if (label.textContent !== nextText) {
+        label.textContent = nextText;
+      }
+    }
+
+    for (const cachedLabel of Array.from(this.tagCaseOriginalText.keys())) {
+      if (!cachedLabel.isConnected || !seenLabels.has(cachedLabel)) {
+        this.tagCaseOriginalText.delete(cachedLabel);
+      }
+    }
+  }
+
+  private restoreAllTagLabels(): void {
+    for (const [label, cached] of this.tagCaseOriginalText.entries()) {
+      if (label.isConnected) {
+        label.textContent = cached.original;
+      }
+    }
+    this.tagCaseOriginalText.clear();
+  }
+
+  private computeCasedTagLabel(original: string, mode: TagCaseMode): string {
+    switch (mode) {
+      case 'lower':
+        return original.toLowerCase();
+      case 'upper':
+        return original.toUpperCase();
+      case 'camel':
+        return this.toCamelCaseLabel(original);
+      default:
+        return original;
+    }
+  }
+
+  private toCamelCaseLabel(text: string): string {
+    const countSuffixMatch = text.match(/^(.*?)(\s*\(\d+\)\s*)$/);
+    const main = countSuffixMatch ? countSuffixMatch[1] ?? text : text;
+    const suffix = countSuffixMatch ? countSuffixMatch[2] ?? '' : '';
+
+    const camelCased = main
+      .split('/')
+      .map((segment) => this.toCamelCaseSegment(segment))
+      .join('/');
+
+    return `${camelCased}${suffix}`;
+  }
+
+  private toCamelCaseSegment(segment: string): string {
+    const words = segment.split(/[\s_-]+/).filter((word) => word.length > 0);
+    if (words.length === 0) {
+      return segment;
+    }
+
+    return words
+      .map((word, index) => {
+        const lower = word.toLowerCase();
+        if (index === 0) {
+          return lower;
+        }
+        return lower.charAt(0).toUpperCase() + lower.slice(1);
+      })
+      .join('');
   }
 
   private normalizeTagValue(value: string): string {
@@ -615,6 +746,7 @@ export default class NotebookNavigatorCompanionPlugin extends Plugin {
     }
     this.refreshFocusedTreeDimming();
     this.enhanceQuickActionPanels();
+    this.applyTagCaseTransform();
   }
 
   private async setRelationLines(
@@ -968,6 +1100,24 @@ class NotebookNavigatorCompanionSettingTab extends PluginSettingTab {
         });
       });
 
+    new Setting(containerEl)
+      .setName('Tag case in navigator')
+      .setDesc('Change how tags are displayed in the Notebook Navigator pane, without changing the underlying frontmatter tag.')
+      .addDropdown((dropdown) => {
+        dropdown
+          .addOption('none', 'As written')
+          .addOption('lower', 'lowercase')
+          .addOption('upper', 'UPPERCASE')
+          .addOption('camel', 'camelCase')
+          .setValue(settings.tagCaseInNavigator)
+          .onChange(async (value: string) => {
+            if (value !== 'none' && value !== 'lower' && value !== 'upper' && value !== 'camel') {
+              return;
+            }
+            await this.plugin.updateSettings({ tagCaseInNavigator: value });
+          });
+      });
+
     containerEl.createEl('h3', { text: 'Relation lines' });
     new Setting(containerEl)
       .setName('Enable relation lines')
@@ -1030,7 +1180,8 @@ class NotebookNavigatorCompanionSettingTab extends PluginSettingTab {
             frontmatterTagClickBehavior: 'search',
             autoTagCtrlNNewNotesFromSelectedTag: false,
             dimTagsOutsideFocusedTree: false,
-            addDeleteToQuickActions: true
+            addDeleteToQuickActions: true,
+            tagCaseInNavigator: 'none'
           });
           this.display();
         });
